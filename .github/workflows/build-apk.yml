@@ -1,5 +1,3 @@
-build-apk.yml
-
 name: Build NivasDesk Android APK
 
 on:
