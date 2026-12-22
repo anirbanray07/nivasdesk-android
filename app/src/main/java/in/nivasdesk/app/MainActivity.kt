@@ -32,6 +32,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import java.io.File
 import java.io.FileOutputStream
@@ -64,27 +65,15 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
             if (id == -1L || id != lastDownloadId) return
-
             val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val query = DownloadManager.Query().setFilterById(id)
-            val cursor = dm.query(query)
+            val cursor = dm.query(DownloadManager.Query().setFilterById(id))
             if (cursor != null && cursor.moveToFirst()) {
                 val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
                 if (statusIdx >= 0 && cursor.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL) {
                     val uri = dm.getUriForDownloadedFile(id)
                     val mime = dm.getMimeTypeForDownloadedFile(id) ?: "application/pdf"
                     Toast.makeText(this@MainActivity, "Saved to Downloads!", Toast.LENGTH_SHORT).show()
-                    if (uri != null) {
-                        val openIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, mime)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        try {
-                            startActivity(openIntent)
-                        } catch (_: Exception) {
-                            Toast.makeText(this@MainActivity, "File saved in Downloads folder.", Toast.LENGTH_LONG).show()
-                        }
-                    }
+                    if (uri != null) openUriWithApp(uri, mime)
                 }
                 cursor.close()
             }
@@ -147,14 +136,11 @@ class MainActivity : AppCompatActivity() {
                     return if (uri.host == appHost) {
                         false
                     } else {
-                        try {
-                            startActivity(Intent(Intent.ACTION_VIEW, uri))
-                        } catch (_: Exception) {}
+                        try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: Exception) {}
                         true
                     }
                 }
 
-                // Handle mailto:, tel:, upi://, whatsapp:, etc.
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                 } catch (_: Exception) {
@@ -189,7 +175,7 @@ class MainActivity : AppCompatActivity() {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.startsWith("data:")) {
                 val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                saveDataUrlToDownloads(url, guessedName)
+                saveAndHandleBase64(url, guessedName, openAfter = true, shareInstead = false)
             } else if (url.startsWith("http://") || url.startsWith("https://")) {
                 enqueueSystemDownload(url, userAgent, contentDisposition, mimeType)
             }
@@ -197,15 +183,23 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    finish()
-                }
+                if (webView.canGoBack()) webView.goBack() else finish()
             }
         })
 
         webView.loadUrl(appUrl)
+    }
+
+    private fun openUriWithApp(uri: Uri, mime: String) {
+        val openIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(openIntent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Saved in Downloads folder!", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun enqueueSystemDownload(
@@ -234,35 +228,64 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveDataUrlToDownloads(dataUrl: String, fileName: String) {
-        try {
-            val parts = dataUrl.split(",", limit = 2)
-            if (parts.size != 2) return
-            val meta = parts[0]
-            val mime = meta.substringAfter("data:").substringBefore(";").ifEmpty { "application/octet-stream" }
-            val bytes = Base64.decode(parts[1], Base64.DEFAULT)
+    private fun saveAndHandleBase64(dataUrl: String, rawFileName: String, openAfter: Boolean, shareInstead: Boolean) {
+        Thread {
+            try {
+                val safeName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifEmpty { "NivasDesk-File.pdf" }
+                val parts = dataUrl.split(",", limit = 2)
+                if (parts.size != 2) throw IllegalArgumentException("Invalid file data")
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                val meta = parts[0]
+                val mime = meta.substringAfter("data:").substringBefore(";").ifEmpty {
+                    if (safeName.endsWith(".png", true)) "image/png"
+                    else if (safeName.endsWith(".csv", true)) "text/csv"
+                    else "application/pdf"
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                    Toast.makeText(this, "Saved $fileName to Downloads!", Toast.LENGTH_LONG).show()
+                val bytes = Base64.decode(parts[1], Base64.DEFAULT)
+
+                // Always write a temp copy in cacheDir for safe FileProvider open/share
+                val cacheFile = File(cacheDir, safeName)
+                FileOutputStream(cacheFile).use { it.write(bytes) }
+                val shareUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", cacheFile)
+
+                if (!shareInstead) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                            put(MediaStore.Downloads.MIME_TYPE, mime)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val dlUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        if (dlUri != null) {
+                            contentResolver.openOutputStream(dlUri)?.use { it.write(bytes) }
+                        }
+                    } else {
+                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        if (!dir.exists()) dir.mkdirs()
+                        FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
+                    }
                 }
-            } else {
-                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (!dir.exists()) dir.mkdirs()
-                val outFile = File(dir, fileName)
-                FileOutputStream(outFile).use { it.write(bytes) }
-                Toast.makeText(this, "Saved $fileName to Downloads!", Toast.LENGTH_LONG).show()
+
+                runOnUiThread {
+                    if (shareInstead) {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = mime
+                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                            putExtra(Intent.EXTRA_SUBJECT, safeName)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(sendIntent, "Share $safeName"))
+                    } else {
+                        Toast.makeText(this, "Saved $safeName to Downloads!", Toast.LENGTH_LONG).show()
+                        if (openAfter) openUriWithApp(shareUri, mime)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
-        }
+        }.start()
     }
 
     inner class WebAppBridge {
@@ -275,8 +298,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun saveBase64File(dataUrl: String, fileName: String) {
-            runOnUiThread { saveDataUrlToDownloads(dataUrl, fileName) }
+        fun saveBase64File(dataUrl: String, fileName: String, openAfter: Boolean = true) {
+            saveAndHandleBase64(dataUrl, fileName, openAfter = openAfter, shareInstead = false)
+        }
+
+        @JavascriptInterface
+        fun shareBase64File(dataUrl: String, fileName: String) {
+            saveAndHandleBase64(dataUrl, fileName, openAfter = false, shareInstead = true)
         }
 
         @JavascriptInterface
