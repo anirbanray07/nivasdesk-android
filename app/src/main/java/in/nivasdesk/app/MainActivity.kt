@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var lastDownloadId: Long = -1L
+    private var lastBackPressTime: Long = 0L
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -183,7 +184,21 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.canGoBack()) webView.goBack() else finish()
+                webView.evaluateJavascript("window.handleAndroidBack ? window.handleAndroidBack() : 'EXIT'") { result ->
+                    if (result != null && result.contains("HANDLED")) {
+                        // Modal closed or returned to main tab inside web app
+                    } else if (webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        val now = System.currentTimeMillis()
+                        if (now - lastBackPressTime < 2000L) {
+                            finish()
+                        } else {
+                            lastBackPressTime = now
+                            Toast.makeText(this@MainActivity, "Press Back again to exit", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
             }
         })
 
@@ -243,7 +258,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 val bytes = Base64.decode(parts[1], Base64.DEFAULT)
 
-                // Always write a temp copy in cacheDir for safe FileProvider open/share
                 val cacheFile = File(cacheDir, safeName)
                 FileOutputStream(cacheFile).use { it.write(bytes) }
                 val shareUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", cacheFile)
