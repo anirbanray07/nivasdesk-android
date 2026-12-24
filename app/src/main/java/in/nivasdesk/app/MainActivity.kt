@@ -127,6 +127,7 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 swipeRefresh.isRefreshing = false
+                swipeRefresh.isEnabled = true
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -179,6 +180,8 @@ class MainActivity : AppCompatActivity() {
                 saveAndHandleBase64(url, guessedName, openAfter = true, shareInstead = false)
             } else if (url.startsWith("http://") || url.startsWith("https://")) {
                 enqueueSystemDownload(url, userAgent, contentDisposition, mimeType)
+            } else if (url.startsWith("blob:")) {
+                Toast.makeText(this, "Use the PDF / Download button inside the portal.", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -217,12 +220,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun hasLegacyStoragePermission(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun enqueueSystemDownload(
         url: String,
         userAgent: String?,
         contentDisposition: String?,
         mimeType: String?
     ) {
+        if (!hasLegacyStoragePermission()) {
+            storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            Toast.makeText(this, "Please grant storage permission and try again.", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType ?: "application/pdf")
             val request = DownloadManager.Request(Uri.parse(url)).apply {
@@ -244,6 +257,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveAndHandleBase64(dataUrl: String, rawFileName: String, openAfter: Boolean, shareInstead: Boolean) {
+        if (!shareInstead && !hasLegacyStoragePermission()) {
+            storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            Toast.makeText(this, "Please grant storage permission and try again.", Toast.LENGTH_SHORT).show()
+            return
+        }
         Thread {
             try {
                 val safeName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifEmpty { "NivasDesk-File.pdf" }
@@ -304,6 +322,14 @@ class MainActivity : AppCompatActivity() {
 
     inner class WebAppBridge {
         @JavascriptInterface
+        fun setPullToRefreshEnabled(enabled: Boolean) {
+            runOnUiThread {
+                swipeRefresh.isEnabled = enabled
+                if (!enabled) swipeRefresh.isRefreshing = false
+            }
+        }
+
+        @JavascriptInterface
         fun downloadFile(url: String, fileName: String, mimeType: String) {
             runOnUiThread {
                 val disp = "attachment; filename=\"$fileName\""
@@ -345,6 +371,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         try { unregisterReceiver(downloadReceiver) } catch (_: Exception) {}
+        try {
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 }
